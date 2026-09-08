@@ -90,8 +90,12 @@ class LiveCaptureSource final : public PacketSource {
   uint32_t link_type_ = static_cast<uint32_t>(LinkType::kEthernet);
   Options opt_{};
   std::vector<uint8_t> buffer_;
-  size_t buffer_used_ = 0;
-  size_t buffer_offset_ = 0;
+  // Used only by the macOS BPF backend, which reads a batch of records into one
+  // buffer; the Linux AF_PACKET backend reads one datagram at a time and does
+  // not touch these. maybe_unused keeps -Werror=unused-private-field happy on
+  // the platform whose backend does not use them.
+  [[maybe_unused]] size_t buffer_used_ = 0;
+  [[maybe_unused]] size_t buffer_offset_ = 0;
   bool stopped_ = false;
 };
 

@@ -82,7 +82,7 @@ TEST("flat_hash/differential_against_unordered_map") {
   std::mt19937 rng(1234);
 
   for (int op = 0; op < 200000; ++op) {
-    const uint32_t key = rng() % 3000;
+    const uint32_t key = static_cast<uint32_t>(rng() % 3000);
     const int action = static_cast<int>(rng() % 10);
     if (action < 6) {
       const uint64_t value = rng();

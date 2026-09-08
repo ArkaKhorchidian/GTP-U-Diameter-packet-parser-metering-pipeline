@@ -5,6 +5,14 @@
 # driver that replays corpus files or generates pseudo-random input, so the
 # harnesses stay compiled and exercised everywhere, and CTest can run them.
 
+# libFuzzer builds with AddressSanitizer + UBSan, which cannot coexist with
+# ThreadSanitizer. Skip the fuzz targets under TSan rather than emitting an
+# object with conflicting -fsanitize flags.
+if(GTPM_TSAN)
+  message(STATUS "  fuzzing    : skipped (incompatible with ThreadSanitizer)")
+  return()
+endif()
+
 include(CheckCXXSourceCompiles)
 set(CMAKE_REQUIRED_FLAGS "-fsanitize=fuzzer")
 check_cxx_source_compiles("
