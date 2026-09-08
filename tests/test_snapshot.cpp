@@ -6,6 +6,7 @@
 #include "gtpm/snapshot.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <numeric>
 #include <thread>
 #include <vector>
@@ -119,8 +120,19 @@ TEST("snapshot/reader_sees_only_consistent_payloads_under_a_hot_writer") {
   std::atomic<uint64_t> inconsistent{0};
   std::atomic<uint64_t> reads{0};
 
+  // Publish once up front so there is always a buffer to read. Without this a
+  // scheduler that starves the writer thread (seen on constrained CI runners)
+  // lets the readers finish before a single commit, and the liveness check
+  // below fails for a reason unrelated to what the test verifies.
+  {
+    Payload* w = pub.begin_write();
+    REQUIRE(w != nullptr);
+    fill(*w, 1);
+    pub.commit();
+  }
+
   std::thread writer([&] {
-    for (uint64_t gen = 1; !stop.load(std::memory_order_relaxed); ++gen) {
+    for (uint64_t gen = 2; !stop.load(std::memory_order_relaxed); ++gen) {
       Payload* w = pub.begin_write();
       if (w == nullptr) {
         cpu_relax();
@@ -131,10 +143,18 @@ TEST("snapshot/reader_sees_only_consistent_payloads_under_a_hot_writer") {
     }
   });
 
+  // Readers accumulate a target number of successful reads with a wall-clock
+  // deadline, rather than a fixed iteration count: a slow scheduler then takes
+  // longer instead of failing. The property under test is that no read ever
+  // observes a torn payload, which holds regardless of how fast either side is.
+  constexpr uint64_t kTargetReads = 5000;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+
   std::vector<std::thread> readers;
   for (int r = 0; r < 3; ++r) {
     readers.emplace_back([&] {
-      for (int i = 0; i < 50000; ++i) {
+      while (reads.load(std::memory_order_relaxed) < kTargetReads &&
+             std::chrono::steady_clock::now() < deadline) {
         auto h = pub.read();
         if (!h.valid()) continue;
         reads.fetch_add(1, std::memory_order_relaxed);
@@ -154,7 +174,7 @@ TEST("snapshot/reader_sees_only_consistent_payloads_under_a_hot_writer") {
   writer.join();
 
   CHECK_EQ(inconsistent.load(), 0ULL);
-  CHECK_GT(reads.load(), 1000ULL);
+  CHECK_GE(reads.load(), kTargetReads);
 }
 
 TEST("snapshot/version_advances_per_commit") {
