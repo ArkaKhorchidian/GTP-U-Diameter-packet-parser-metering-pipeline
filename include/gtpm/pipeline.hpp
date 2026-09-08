@@ -16,6 +16,7 @@
 #include "gtpm/meter_event.hpp"
 #include "gtpm/net.hpp"
 #include "gtpm/security.hpp"
+#include "gtpm/seqlock.hpp"
 #include "gtpm/spsc_ring.hpp"
 
 namespace gtpm {
@@ -48,6 +49,12 @@ struct IngestStats {
   uint64_t sec_alerts = 0;          ///< SecurityEvents that were emitted
   uint64_t sec_alerts_dropped = 0;  ///< alerts lost because the ring was full
 };
+
+/// The ingest thread publishes its stats into a seqlock this often (in frames)
+/// so the metering thread can read a consistent copy for the snapshot without a
+/// data race. A power of two so the check is a mask. 240 bytes every 64 frames
+/// is a hot-in-L1 store amortising to well under a byte per frame.
+inline constexpr uint32_t kIngestPublishEvery = 64;
 
 enum class FrameOutcome : uint8_t {
   kMetered = 0,    ///< produced a MeterEvent
@@ -82,6 +89,17 @@ class Ingest {
   /// Route security alerts to `sink` (owned by the caller; may be null).
   void set_security_sink(SpscRing<SecurityEvent>* sink) noexcept { sec_ring_ = sink; }
 
+  /// Publish IngestStats into `pub` periodically so another thread can read a
+  /// consistent copy. Owned by the caller; may be null. Also call publish_stats()
+  /// once after the last frame for an exact final value.
+  void set_stats_sink(Seqlock<IngestStats>* pub) noexcept { stats_pub_ = pub; }
+
+  /// Publish the current stats immediately. Must be called on the same thread
+  /// that calls process_*(), i.e. the single writer of stats_.
+  void publish_stats() noexcept {
+    if (stats_pub_ != nullptr) stats_pub_->store(stats_);
+  }
+
   [[nodiscard]] const IngestStats& stats() const noexcept { return stats_; }
   void reset_stats() noexcept { stats_ = IngestStats{}; }
 
@@ -100,6 +118,11 @@ class Ingest {
 
   /// Process one IP packet (no Ethernet header), e.g. from a raw IP socket.
   FrameOutcome process_ip(Bytes ip_packet, uint64_t ts_ns, uint16_t wire_bytes) noexcept {
+    // Publish a consistent stats snapshot on a cadence so the metering thread's
+    // reader never races the live struct. One predictable branch per packet.
+    if (stats_pub_ != nullptr && (++publish_tick_ & (kIngestPublishEvery - 1)) == 0) {
+      stats_pub_->store(stats_);
+    }
     const IpPacket outer = parse_ip(ip_packet);
     if (!outer.valid) {
       ++stats_.non_ip;
@@ -358,6 +381,8 @@ class Ingest {
   SpscRing<MeterEvent>* meter_ring_ = nullptr;
   SpscRing<GyEvent>* gy_ring_ = nullptr;
   SpscRing<SecurityEvent>* sec_ring_ = nullptr;
+  Seqlock<IngestStats>* stats_pub_ = nullptr;
+  uint32_t publish_tick_ = 0;
   IngestStats stats_{};
 };
 

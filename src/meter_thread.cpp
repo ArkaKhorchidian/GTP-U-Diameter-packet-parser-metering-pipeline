@@ -44,6 +44,7 @@ Runtime::Runtime(RuntimeConfig cfg)
       ingest_(&meter_ring_, &gy_ring_, cfg_.ingest),
       enum_detector_(cfg_.meter.security) {
   engine_.set_record_sink(&record_ring_);
+  ingest_.set_stats_sink(&ingest_stats_);
   // Two producer threads, so two SPSC rings: the ingest thread pushes onto its
   // own, the metering thread onto its own, and the single reporter drains both.
   // Sharing one ring would break the single-producer contract.
@@ -97,6 +98,10 @@ void Runtime::start() {
 
 void Runtime::stop() {
   if (!running_.exchange(false)) return;
+  // Runs on the caller thread, which is the ingest thread (the single writer of
+  // the ingest stats), so this final publish is race-free and gives the meter
+  // thread's closing snapshot an exact value.
+  ingest_.publish_stats();
   meter_stop_.store(true, std::memory_order_release);
   if (meter_thread_.joinable()) meter_thread_.join();
   reporter_stop_.store(true, std::memory_order_release);
@@ -163,7 +168,11 @@ void Runtime::publish_locked(uint64_t now) {
 
   PipelineSnapshot snap;
   snap.meter = engine_.stats();
-  snap.ingest = ingest_.stats();
+  // Read the ingest thread's stats through the seqlock rather than the live
+  // struct it is concurrently mutating; a never-written seqlock reads as zeros.
+  IngestStats istat{};
+  (void)ingest_stats_.load(istat);
+  snap.ingest = istat;
   snap.latency = summarize(latency_);
   snap.publish_wall_ns = wall_ns();
   snap.publish_mono_ns = now;
@@ -183,7 +192,7 @@ void Runtime::publish_locked(uint64_t now) {
                                           static_cast<double>(engine_.teid_map().lookup_count());
   snap.meter_batches = meter_batches_;
   snap.meter_idle_polls = meter_idle_polls_;
-  const IngestStats& is = ingest_.stats();
+  const IngestStats& is = istat;
   snap.sec_nested_gtpu = is.sec_nested_gtpu;
   snap.sec_encap_depth_exceeded = is.sec_encap_depth_exceeded;
   snap.sec_inner_cp_proto = is.sec_inner_cp_proto;

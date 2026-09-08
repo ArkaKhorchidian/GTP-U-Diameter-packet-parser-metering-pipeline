@@ -142,6 +142,7 @@ class Runtime {
   Histogram latency_;
 
   Seqlock<PipelineSnapshot> stats_;
+  Seqlock<IngestStats> ingest_stats_;  ///< published by the ingest thread, read by metering
   SnapshotPublisher<DetailSnapshot> detail_;
 
   std::thread meter_thread_;
