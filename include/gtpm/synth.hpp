@@ -144,6 +144,24 @@ namespace detail {
   return ip;
 }
 
+/// IPv4 + SCTP with a single DATA-like chunk, for exercising the inner-NGAP
+/// classifier. Not a conformant SCTP association — just enough header for the
+/// parser to lift the ports, which is all the detector reads.
+[[nodiscard]] inline Buf build_ipv4_sctp(const UdpSpec& s, Bytes payload) {
+  const uint16_t total_len = static_cast<uint16_t>(20 + 12 + payload.size());
+  Buf ip;
+  ip.reserve(total_len);
+  const auto header = detail::ipv4_header(s.src_ip, s.dst_ip, static_cast<uint8_t>(IpProto::kSctp),
+                                          total_len, s.ttl);
+  ip.insert(ip.end(), header.begin(), header.end());
+  put_be16(ip, s.src_port);
+  put_be16(ip, s.dst_port);
+  put_be32(ip, 0);  // verification tag
+  put_be32(ip, 0);  // checksum (not verified by the pipeline)
+  put_bytes(ip, payload);
+  return ip;
+}
+
 struct Udp6Spec {
   IpAddr src{};
   IpAddr dst{};
@@ -280,6 +298,25 @@ struct GtpuSpec {
   us.dst_port = kGtpuPort;
   const Buf ip = build_ipv4_udp(us, Bytes(gtp.data(), gtp.size()));
   return build_ethernet(Bytes(ip.data(), ip.size()));
+}
+
+/// Build the inner GTPH of a nested (GTP-U-in-GTP-U) packet: an inner IP/UDP
+/// header addressed to `inner_dst_ip`:2152, carrying a GTP-U header with
+/// `inner_teid` wrapped around `innermost`. This is the structure the paper's
+/// protocol-tunneling attacks use; it exists here only so the *detector* can be
+/// tested against it offline. It constructs no live traffic and drives nothing
+/// but this repo's own parser.
+[[nodiscard]] inline Buf build_nested_inner(uint32_t inner_teid, Bytes innermost,
+                                            uint32_t inner_dst_ip = ipv4(10, 45, 0, 9)) {
+  GtpuSpec inner_gs;
+  inner_gs.teid = inner_teid;
+  const Buf inner_gtp = build_gtpu(inner_gs, innermost);
+  UdpSpec us;
+  us.src_ip = ipv4(10, 45, 0, 1);
+  us.dst_ip = inner_dst_ip;
+  us.src_port = kGtpuPort;
+  us.dst_port = kGtpuPort;
+  return build_ipv4_udp(us, Bytes(inner_gtp.data(), inner_gtp.size()));
 }
 
 /// A payload of `n` deterministic, non-constant bytes.

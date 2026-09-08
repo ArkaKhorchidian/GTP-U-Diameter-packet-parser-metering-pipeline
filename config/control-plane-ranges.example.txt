@@ -1,0 +1,19 @@
+# Control-plane / management address ranges for gtp-meter --cp-ranges.
+#
+# Inner (encapsulated) user-plane traffic destined for any range here is
+# flagged as network boundary bridging (Shaik/Jaschek/Seifert, CCS '25): a UE
+# should never be sending packets to the AMF, SMF or a UPF management interface
+# through its own data tunnel. Combined with an inner control-plane protocol
+# (NGAP/PFCP/GTP-C) it is the high-confidence bridging signature.
+#
+# One CIDR per line; IPv4 and IPv6 both accepted; '#' comments. These are
+# examples — replace with the actual internal ranges of the core you monitor.
+
+# AMF / SMF signalling and management (N2 / N4 control)
+10.100.200.0/24
+
+# UPF management interface
+10.100.201.0/24
+
+# Example IPv6 control-plane prefix
+# fd00:5gc:cp::/48

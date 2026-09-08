@@ -16,6 +16,11 @@
 #include <string>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <cstring>
+
+#include "gtpm/byte_order.hpp"
+
 namespace gtpm {
 
 /// One PDU session: an IMSI plus its uplink and downlink tunnels.
@@ -24,6 +29,7 @@ struct SessionSpec {
   uint32_t ul_teid = 0;  ///< UPF-allocated: packets arriving on it are uplink
   uint32_t dl_teid = 0;  ///< gNB/eNB-allocated: packets on it are downlink
   uint32_t rating_group = 0;
+  uint32_t ue_ipv4 = 0;  ///< the UE's assigned inner IP, for source-binding checks (0 = unset)
   std::string msisdn;
   std::string apn;
 
@@ -119,6 +125,12 @@ namespace detail {
     }
     if (cols.size() > 4) s.msisdn = cols[4];
     if (cols.size() > 5) s.apn = cols[5];
+    if (cols.size() > 6 && !cols[6].empty()) {
+      in_addr v4{};
+      if (::inet_pton(AF_INET, cols[6].c_str(), &v4) == 1) {
+        s.ue_ipv4 = load_be32(reinterpret_cast<const uint8_t*>(&v4.s_addr));
+      }
+    }
 
     if (!s.valid()) {
       ++result.skipped_lines;
@@ -135,10 +147,17 @@ namespace detail {
                                              const std::vector<SessionSpec>& sessions) {
   std::ofstream out(path, std::ios::trunc);
   if (!out) return false;
-  out << "imsi,ul_teid,dl_teid,rating_group,msisdn,apn\n";
+  out << "imsi,ul_teid,dl_teid,rating_group,msisdn,apn,ue_ipv4\n";
   for (const SessionSpec& s : sessions) {
+    char ue[16] = "";
+    if (s.ue_ipv4 != 0) {
+      in_addr v4{};
+      const uint32_t be = __builtin_bswap32(s.ue_ipv4);
+      std::memcpy(&v4.s_addr, &be, 4);
+      (void)::inet_ntop(AF_INET, &v4, ue, sizeof(ue));
+    }
     out << s.imsi << ',' << s.ul_teid << ',' << s.dl_teid << ',' << s.rating_group << ','
-        << s.msisdn << ',' << s.apn << '\n';
+        << s.msisdn << ',' << s.apn << ',' << ue << '\n';
   }
   return static_cast<bool>(out);
 }

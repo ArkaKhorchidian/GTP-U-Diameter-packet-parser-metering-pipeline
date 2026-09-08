@@ -21,6 +21,7 @@
 #include "gtpm/clock.hpp"
 #include "gtpm/flat_hash.hpp"
 #include "gtpm/meter_event.hpp"
+#include "gtpm/security.hpp"
 #include "gtpm/session.hpp"
 #include "gtpm/spsc_ring.hpp"
 #include "gtpm/usage_record.hpp"
@@ -71,6 +72,7 @@ struct SubscriberInfo {
 /// already pulled in.
 struct TeidBinding {
   uint32_t sub_idx = 0;
+  uint32_t ue_ip = 0;  ///< the UE's inner IPv4, for the source-binding check (0 = unset)
   uint8_t dir = static_cast<uint8_t>(Direction::kUnknown);
   uint8_t slot = 0;  ///< pre-resolved accounting slot for this tunnel
   uint16_t _pad = 0;
@@ -120,6 +122,10 @@ struct PipelineStats {
   uint64_t subscribers_learned = 0;
   uint64_t sessions_released = 0;
   uint64_t last_event_ns = 0;
+  // Source-binding check (CCS '25 A2 / reflection). A packet whose inner source
+  // IP is not the UE bound to its TEID is not billed to that subscriber.
+  uint64_t source_spoof_events = 0;
+  uint64_t source_spoof_bytes = 0;
 };
 
 struct MeterConfig {
@@ -133,6 +139,7 @@ struct MeterConfig {
   size_t sweep_fraction = 16;  ///< table slices per full sweep; bounds per-call work
   bool track_flows = true;
   bool learn_unknown_teids = false;  ///< a real UPF meters only installed PDRs
+  SecurityConfig security{};         ///< source-binding + enumeration detection
 };
 
 /// Owns all metering state. Single-threaded by contract: one instance per
@@ -154,6 +161,10 @@ class MeterEngine {
 
   /// Route emitted usage records to `sink`. Not owned; must outlive the engine.
   void set_record_sink(SpscRing<UsageRecord>* sink) noexcept { record_sink_ = sink; }
+
+  /// Route metering-side security alerts (source spoof, unknown-TEID probes) to
+  /// `sink`. Owned by the caller; may be null.
+  void set_security_sink(SpscRing<SecurityEvent>* sink) noexcept { security_sink_ = sink; }
 
   // -------------------------------------------------------------------------
   // Control plane (what PFCP would drive)
@@ -200,8 +211,12 @@ class MeterEngine {
 
     const uint8_t slot = assign_slot(info, spec.rating_group);
     bool bound = true;
-    if (spec.ul_teid != 0) bound &= bind_teid(spec.ul_teid, idx, Direction::kUplink, slot);
-    if (spec.dl_teid != 0) bound &= bind_teid(spec.dl_teid, idx, Direction::kDownlink, slot);
+    if (spec.ul_teid != 0) {
+      bound &= bind_teid(spec.ul_teid, idx, Direction::kUplink, slot, spec.ue_ipv4);
+    }
+    if (spec.dl_teid != 0) {
+      bound &= bind_teid(spec.dl_teid, idx, Direction::kDownlink, slot, spec.ue_ipv4);
+    }
     if (!bound) return SIZE_MAX;
     return idx;
   }
@@ -256,6 +271,11 @@ class MeterEngine {
       if (!cfg_.learn_unknown_teids) {
         ++stats_.unknown_teid_events;
         stats_.unknown_teid_bytes += ev.bytes;
+        // A packet on a TEID with no installed session is the raw material of
+        // TEID enumeration; the reporter correlates these per source.
+        if (cfg_.security.enabled && cfg_.security.detect_enumeration) {
+          emit_security_meter(ev, 0, kSecUnknownTeid);
+        }
         return;
       }
       binding = learn_teid(ev);
@@ -263,6 +283,20 @@ class MeterEngine {
         ++stats_.unknown_teid_events;
         stats_.unknown_teid_bytes += ev.bytes;
         return;
+      }
+    }
+
+    // Source-binding check (A2 / reflection). A UE may only source packets from
+    // its own inner IP; a mismatch means the bytes are being attributed to a
+    // subscriber who did not send them, so they are alerted and not billed.
+    // Uplink only: downlink inner source is the remote peer, not the UE.
+    if (cfg_.security.enabled && cfg_.security.check_source_binding) [[unlikely]] {
+      const bool uplink = binding->dir != static_cast<uint8_t>(Direction::kDownlink);
+      if (uplink && binding->ue_ip != 0 && ev.ip_version == 4 && ev.src_ip != binding->ue_ip) {
+        ++stats_.source_spoof_events;
+        stats_.source_spoof_bytes += ev.bytes;
+        emit_security_meter(ev, binding->ue_ip, kSecSourceSpoof);
+        return;  // do not bill the bound subscriber for a spoofed packet
       }
     }
 
@@ -447,14 +481,36 @@ class MeterEngine {
   /// Returns false when the TEID table is full. That is a configuration
   /// failure, not a packet-level event, and it must be loud: a session that
   /// silently fails to bind bills nobody for real traffic.
-  bool bind_teid(uint32_t teid, size_t sub_idx, Direction dir, uint8_t slot) {
+  bool bind_teid(uint32_t teid, size_t sub_idx, Direction dir, uint8_t slot, uint32_t ue_ip = 0) {
     TeidBinding b;
     b.sub_idx = static_cast<uint32_t>(sub_idx);
+    b.ue_ip = ue_ip;
     b.dir = static_cast<uint8_t>(dir);
     b.slot = slot;
     if (teid_map_.insert(teid, b)) return true;
     ++stats_.teid_bind_failures;
     return false;
+  }
+
+  /// Metering-thread security alert (source spoof, unknown-TEID probe). Bumps
+  /// nothing itself beyond emission; the specific counters are bumped by the
+  /// caller so the hot path stays a straight line.
+  void emit_security_meter(const MeterEvent& ev, uint32_t bound_ue_ip, uint16_t bits) noexcept {
+    if (security_sink_ == nullptr) return;
+    SecurityEvent se;
+    se.ts_ns = ev.ts_ns;
+    se.outer_src_ip = ev.outer_src_ip;
+    se.outer_teid = ev.teid;
+    se.inner_src_ip = ev.src_ip;
+    se.inner_dst_ip = ev.dst_ip;
+    se.inner_src_port = ev.src_port;
+    se.inner_dst_port = ev.dst_port;
+    se.inner_proto = ev.proto;
+    se.inner_ip_version = ev.ip_version;
+    se.bound_ue_ip = bound_ue_ip;
+    se.encap_depth = ev.encap_depth;
+    se.flags = static_cast<uint16_t>(bits | ev.sec_flags);
+    (void)security_sink_->try_push(se);  // drop-and-count: metering never blocks
   }
 
   /// Assign an accounting slot for `bucket_id`, or return the aggregate slot.
@@ -605,6 +661,7 @@ class MeterEngine {
   size_t flow_mask_ = 0;
   std::unordered_map<uint64_t, size_t> imsi_index_;  ///< control plane only
   SpscRing<UsageRecord>* record_sink_ = nullptr;
+  SpscRing<SecurityEvent>* security_sink_ = nullptr;
   PipelineStats stats_{};
   size_t next_sub_ = 0;
   size_t sweep_cursor_ = 0;

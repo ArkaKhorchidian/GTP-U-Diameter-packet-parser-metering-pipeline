@@ -6,7 +6,8 @@ add_library(gtpm_core STATIC
   ingest_pcap.cpp
   ingest_rawsock.cpp
   meter_thread.cpp
-  reporter.cpp)
+  reporter.cpp
+  security.cpp)
 
 target_include_directories(gtpm_core PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(gtpm_core PUBLIC gtpm_flags Threads::Threads)

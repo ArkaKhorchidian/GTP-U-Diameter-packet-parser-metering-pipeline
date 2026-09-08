@@ -15,6 +15,7 @@
 #include "gtpm/gtpu.hpp"
 #include "gtpm/meter_event.hpp"
 #include "gtpm/net.hpp"
+#include "gtpm/security.hpp"
 #include "gtpm/spsc_ring.hpp"
 
 namespace gtpm {
@@ -36,6 +37,16 @@ struct IngestStats {
   uint64_t events_dropped = 0;  ///< metering ring full: the number that matters
   uint64_t gy_events_dropped = 0;
   uint64_t truncated_frames = 0;
+  // Security detection (CCS '25). Each is a count of packets that tripped the
+  // corresponding bit; always bumped even when the alert ring is full.
+  uint64_t sec_nested_gtpu = 0;
+  uint64_t sec_encap_depth_exceeded = 0;
+  uint64_t sec_inner_cp_proto = 0;
+  uint64_t sec_inner_cp_dest = 0;
+  uint64_t sec_boundary_bridge = 0;  ///< inner CP protocol AND inner CP destination
+  uint64_t sec_inspection_incomplete = 0;
+  uint64_t sec_alerts = 0;          ///< SecurityEvents that were emitted
+  uint64_t sec_alerts_dropped = 0;  ///< alerts lost because the ring was full
 };
 
 enum class FrameOutcome : uint8_t {
@@ -56,6 +67,10 @@ struct IngestConfig {
   /// what a charging function counts, and it stays correct under snaplen
   /// truncation.
   bool meter_inner_ip_length = true;
+  /// Tunnel-abuse detection (CCS '25). Off by default: enabling it adds one
+  /// predictable branch to the GTP-U path and, on a flagged packet only, a
+  /// bounded re-inspection. See gtpm/security.hpp.
+  SecurityConfig security{};
 };
 
 /// Stateless frame processor. Owns nothing; rings are supplied by the caller.
@@ -63,6 +78,9 @@ class Ingest {
  public:
   Ingest(SpscRing<MeterEvent>* meter_ring, SpscRing<GyEvent>* gy_ring, IngestConfig cfg = {})
       : cfg_(cfg), meter_ring_(meter_ring), gy_ring_(gy_ring) {}
+
+  /// Route security alerts to `sink` (owned by the caller; may be null).
+  void set_security_sink(SpscRing<SecurityEvent>* sink) noexcept { sec_ring_ = sink; }
 
   [[nodiscard]] const IngestStats& stats() const noexcept { return stats_; }
   void reset_stats() noexcept { stats_ = IngestStats{}; }
@@ -90,7 +108,8 @@ class Ingest {
 
     if (outer.tuple.proto == static_cast<uint8_t>(IpProto::kUdp) &&
         (outer.tuple.dst_port == cfg_.gtpu_port || outer.tuple.src_port == cfg_.gtpu_port)) {
-      return process_gtpu(outer.l4_payload, ts_ns, wire_bytes);
+      return process_gtpu(outer.l4_payload, ts_ns, wire_bytes, outer.tuple.src_v4(),
+                          outer.tuple.dst_v4());
     }
 
     if (cfg_.parse_diameter &&
@@ -105,8 +124,11 @@ class Ingest {
     return FrameOutcome::kNotOurTraffic;
   }
 
-  /// Process the UDP payload of a GTP-U packet.
-  FrameOutcome process_gtpu(Bytes gtpu_pdu, uint64_t ts_ns, uint16_t wire_bytes) noexcept {
+  /// Process the UDP payload of a GTP-U packet. `outer_src`/`outer_dst` are the
+  /// outer IPv4 addresses (0 for IPv6 or when not available); they attribute
+  /// security alerts to a peer and are not used by metering.
+  FrameOutcome process_gtpu(Bytes gtpu_pdu, uint64_t ts_ns, uint16_t wire_bytes,
+                            uint32_t outer_src = 0, uint32_t outer_dst = 0) noexcept {
     GtpuHeader h;
     const GtpuStatus st = parse_gtpu(gtpu_pdu, h);
     if (st != GtpuStatus::kOk) {
@@ -119,6 +141,7 @@ class Ingest {
     ev.ts_ns = ts_ns;
     ev.teid = h.teid;
     ev.msg_type = h.msg_type;
+    ev.outer_src_ip = outer_src;
     ev.wire_bytes = cfg_.count_wire_bytes ? wire_bytes : 0;
     if (h.has_qfi) {
       ev.qfi = h.qfi;
@@ -157,7 +180,63 @@ class Ingest {
       ev.bytes = static_cast<uint32_t>(h.payload.size());
     }
 
+    // One predictable branch when detection is off; the rest of the cost is
+    // paid only by packets that actually trip a bit.
+    if (cfg_.security.enabled) [[unlikely]] {
+      inspect_security(ev, h, inner, outer_dst);
+    }
+
     return push_event(ev) ? FrameOutcome::kMetered : FrameOutcome::kDropped;
+  }
+
+  /// Tunnel-abuse detection over an already-parsed GTP-U + inner IP packet.
+  /// Reads headers only; sets bits on `ev` and, when any bit is set, emits a
+  /// SecurityEvent. Never touches metering state.
+  void inspect_security(MeterEvent& ev, const GtpuHeader& outer_h, const IpPacket& inner,
+                        uint32_t outer_dst) noexcept {
+    const SecurityConfig& sc = cfg_.security;
+    uint16_t bits = 0;
+
+    // The innermost inner-IP packet is what the boundary-bridging / reflection
+    // primitives actually target, so peel nested GTP-U (bounded) and classify
+    // the innermost layer, not the outer one.
+    IpPacket innermost = inner;
+    uint8_t depth = 1;
+    uint32_t inner_teid = 0;
+
+    if (sc.detect_nested) {
+      while (depth < kMaxInspectDepth && innermost.valid &&
+             innermost.tuple.proto == static_cast<uint8_t>(IpProto::kUdp) &&
+             (innermost.tuple.dst_port == cfg_.gtpu_port ||
+              innermost.tuple.src_port == cfg_.gtpu_port)) {
+        GtpuHeader nested;
+        if (parse_gtpu(innermost.l4_payload, nested) != GtpuStatus::kOk || !nested.is_gpdu()) {
+          break;
+        }
+        // A G-PDU whose payload is itself GTP-U has no legitimate cause on N3.
+        bits |= kSecNestedGtpu;
+        ++depth;
+        inner_teid = nested.teid;
+        innermost = parse_ip(nested.payload);
+      }
+      if (depth > sc.max_encap_depth) bits |= kSecEncapDepthExceeded;
+    }
+
+    if (sc.detect_inner_cp && innermost.valid) {
+      bits |= classify_inner_cp_proto(innermost.tuple);
+      if (!sc.cp_addrs.empty() && sc.cp_addrs.contains(innermost.tuple)) {
+        bits |= kSecInnerCpDest;
+      }
+    }
+
+    // A parser that gave up (IPv6 extension-header cap, mid-fragment) is the
+    // silent blind spot both nested- and CP-detection can be steered into, so
+    // make giving up loud rather than swallowing it.
+    if (inspection_incomplete(innermost)) bits |= kSecInspectionIncomplete;
+
+    ev.encap_depth = depth;
+    ev.sec_flags = bits;
+    if (bits != 0) emit_security(ev, outer_h, innermost, inner_teid, outer_dst, bits, depth);
   }
 
   /// Process a buffer holding one or more complete Diameter messages.
@@ -187,6 +266,45 @@ class Ingest {
   }
 
  private:
+  void emit_security(const MeterEvent& ev, const GtpuHeader& outer_h, const IpPacket& innermost,
+                     uint32_t inner_teid, uint32_t outer_dst, uint16_t bits,
+                     uint8_t depth) noexcept {
+    if (bits & kSecNestedGtpu) ++stats_.sec_nested_gtpu;
+    if (bits & kSecEncapDepthExceeded) ++stats_.sec_encap_depth_exceeded;
+    if (bits & kSecInnerCpProtoAny) ++stats_.sec_inner_cp_proto;
+    if (bits & kSecInnerCpDest) ++stats_.sec_inner_cp_dest;
+    if (is_boundary_bridge(bits)) ++stats_.sec_boundary_bridge;
+    if (bits & kSecInspectionIncomplete) ++stats_.sec_inspection_incomplete;
+
+    if (sec_ring_ == nullptr) {
+      ++stats_.sec_alerts;
+      return;
+    }
+    SecurityEvent se;
+    se.ts_ns = ev.ts_ns;
+    se.outer_src_ip = ev.outer_src_ip;
+    se.outer_dst_ip = outer_dst;
+    se.outer_teid = outer_h.teid;
+    se.inner_teid = inner_teid;
+    se.flags = bits;
+    se.encap_depth = depth;
+    if (innermost.valid) {
+      se.inner_proto = innermost.tuple.proto;
+      se.inner_ip_version = innermost.tuple.ip_version;
+      se.inner_src_port = innermost.tuple.src_port;
+      se.inner_dst_port = innermost.tuple.dst_port;
+      if (innermost.tuple.ip_version == 4) {
+        se.inner_src_ip = innermost.tuple.src_v4();
+        se.inner_dst_ip = innermost.tuple.dst_v4();
+      }
+    }
+    if (sec_ring_->try_push(se)) {
+      ++stats_.sec_alerts;
+    } else {
+      ++stats_.sec_alerts_dropped;
+    }
+  }
+
   bool push_event(const MeterEvent& ev) noexcept {
     if (meter_ring_ == nullptr) {
       ++stats_.events_pushed;
@@ -239,6 +357,7 @@ class Ingest {
   IngestConfig cfg_;
   SpscRing<MeterEvent>* meter_ring_ = nullptr;
   SpscRing<GyEvent>* gy_ring_ = nullptr;
+  SpscRing<SecurityEvent>* sec_ring_ = nullptr;
   IngestStats stats_{};
 };
 

@@ -15,6 +15,7 @@ set(GTPM_TESTS
   test_meter
   test_pipeline
   test_session
+  test_security
   test_pcap
   test_snapshot
   test_reporter

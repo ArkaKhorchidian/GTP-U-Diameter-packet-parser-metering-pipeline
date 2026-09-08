@@ -20,9 +20,11 @@
 #include <vector>
 
 #include "gtpm/clock.hpp"
+#include "gtpm/enum_detector.hpp"
 #include "gtpm/histogram.hpp"
 #include "gtpm/meter.hpp"
 #include "gtpm/pipeline.hpp"
+#include "gtpm/security.hpp"
 #include "gtpm/seqlock.hpp"
 #include "gtpm/session.hpp"
 #include "gtpm/snapshot.hpp"
@@ -37,6 +39,7 @@ struct RuntimeConfig {
   size_t meter_ring_size = 1u << 16;
   size_t gy_ring_size = 1u << 12;
   size_t record_ring_size = 1u << 14;
+  size_t security_ring_size = 1u << 14;
   size_t meter_batch = 256;
   int ingest_cpu = -1;  ///< pin the calling thread; -1 leaves it alone
   int meter_cpu = -1;
@@ -63,7 +66,8 @@ struct RuntimeConfig {
   /// With no reader, the metering thread does not scan at all — a Prometheus
   /// scrape every 15 s keeps it warm, and an unobserved pipeline pays nothing.
   uint64_t detail_demand_ttl_ns = 30'000'000'000ULL;
-  std::string records_path;  ///< NDJSON usage records; empty disables writing
+  std::string records_path;   ///< NDJSON usage records; empty disables writing
+  std::string security_path;  ///< NDJSON security alerts; empty disables writing
 };
 
 /// Owns the metering and reporter threads and everything they touch.
@@ -108,6 +112,13 @@ class Runtime {
   [[nodiscard]] uint64_t records_written() const noexcept {
     return records_written_.load(std::memory_order_relaxed);
   }
+  /// Security alerts drained and written by the reporter.
+  [[nodiscard]] uint64_t security_alerts_written() const noexcept {
+    return security_written_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t enumeration_alerts() const noexcept {
+    return enumeration_alerts_.load(std::memory_order_relaxed);
+  }
 
   /// Publish a snapshot immediately. Test hook: avoids sleeping for a tick.
   void publish_now();
@@ -118,11 +129,14 @@ class Runtime {
   void publish_locked(uint64_t now);
   void advance_detail_scan(uint64_t publish_wall_ns);
   void drain_records();
+  void drain_security();
 
   RuntimeConfig cfg_;
   SpscRing<MeterEvent> meter_ring_;
   SpscRing<GyEvent> gy_ring_;
   SpscRing<UsageRecord> record_ring_;
+  SpscRing<SecurityEvent> sec_ring_ingest_;  ///< produced by the ingest thread
+  SpscRing<SecurityEvent> sec_ring_meter_;   ///< produced by the metering thread
   MeterEngine engine_;
   Ingest ingest_;
   Histogram latency_;
@@ -137,6 +151,8 @@ class Runtime {
   std::atomic<bool> reporter_stop_{false};
   std::atomic<uint64_t> records_written_{0};
   std::atomic<uint64_t> record_write_errors_{0};
+  std::atomic<uint64_t> security_written_{0};
+  std::atomic<uint64_t> enumeration_alerts_{0};
 
   uint64_t start_ns_ = 0;
   uint64_t last_publish_ns_ = 0;
@@ -144,6 +160,8 @@ class Runtime {
   uint64_t meter_idle_polls_ = 0;
   uint32_t latency_counter_ = 0;
   std::FILE* records_file_ = nullptr;
+  std::FILE* security_file_ = nullptr;
+  EnumDetector enum_detector_;
 
   // Rolling detail-snapshot build state.
   mutable std::atomic<uint64_t> detail_request_ns_{0};

@@ -197,7 +197,7 @@ Say this explicitly in the README. It shows the transfer is deliberate.
 
 ---
 
-## 8. Talking Points for Ludvig
+## 8. Key Points
 
 - "This is the metering function of a UPF/SGW-U, minus PFCP. Here's where PFCP would plug in."
 - "It's single-threaded per shard by design; scaling is shard-by-TEID, not locks."

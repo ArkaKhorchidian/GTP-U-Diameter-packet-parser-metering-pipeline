@@ -15,6 +15,7 @@
 #include "gtpm/clock.hpp"
 #include "gtpm/reporter.hpp"
 #include "gtpm/runtime.hpp"
+#include "gtpm/security.hpp"
 #include "gtpm/session.hpp"
 #include "gtpm/source.hpp"
 
@@ -62,6 +63,15 @@ TUNING
                           (lower tail latency, burns a core)
   --latency-sample N      sample 1 event in N for latency (default 8)
 
+SECURITY (tunnel-abuse detection, CCS '25 — off by default)
+  --security              enable GTP-U-in-GTP-U, boundary-bridging, source-spoof
+                          and TEID-enumeration detection
+  --max-encap-depth N     alert on GTP-U nesting deeper than N (default 1)
+  --cp-range CIDR         a control-plane address range (AMF/SMF/UPF mgmt);
+                          repeatable. Inner traffic aimed here is boundary-bridging
+  --cp-ranges FILE        load control-plane ranges from a file, one CIDR per line
+  --security-log FILE     append NDJSON security alerts to FILE
+
   -h, --help              this message
 )");
 }
@@ -96,6 +106,11 @@ struct Options {
   bool measure_latency = true;
   bool quiet = false;
   bool busy_poll = false;
+  bool security = false;
+  uint64_t max_encap_depth = 1;
+  std::string security_log;
+  std::string cp_ranges_file;
+  std::vector<std::string> cp_ranges;
 };
 
 /// Wait until `deadline_ns` with sub-millisecond accuracy. sleep_for alone has
@@ -177,6 +192,20 @@ void print_summary(const gtpm::PipelineSnapshot& s, double elapsed_s, uint64_t r
   std::printf("  Gy events            %llu (%llu octets reported)\n",
               static_cast<unsigned long long>(s.meter.gy_events),
               static_cast<unsigned long long>(s.meter.gy_reported_octets));
+  const unsigned long long sec_total =
+      s.sec_nested_gtpu + s.sec_boundary_bridge + s.sec_source_spoof + s.sec_inspection_incomplete;
+  if (sec_total != 0 || s.sec_inner_cp_proto != 0) {
+    std::printf(
+        "  SECURITY ALERTS      nested-gtpu=%llu depth-exceeded=%llu bridge=%llu "
+        "cp-proto=%llu source-spoof=%llu incomplete=%llu enum=%llu\n",
+        static_cast<unsigned long long>(s.sec_nested_gtpu),
+        static_cast<unsigned long long>(s.sec_encap_depth_exceeded),
+        static_cast<unsigned long long>(s.sec_boundary_bridge),
+        static_cast<unsigned long long>(s.sec_inner_cp_proto),
+        static_cast<unsigned long long>(s.sec_source_spoof),
+        static_cast<unsigned long long>(s.sec_inspection_incomplete),
+        static_cast<unsigned long long>(s.sec_enumeration_alerts));
+  }
   std::printf("  TEID table           %llu / %llu entries, load %.3f, %.2f probes/lookup\n",
               static_cast<unsigned long long>(s.teid_table_size),
               static_cast<unsigned long long>(s.teid_table_capacity), s.teid_load_factor,
@@ -248,6 +277,16 @@ int main(int argc, char** argv) {
       opt.measure_latency = false;
     } else if (arg == "--busy-poll") {
       opt.busy_poll = true;
+    } else if (arg == "--security") {
+      opt.security = true;
+    } else if (arg == "--max-encap-depth") {
+      if (!parse_u64_arg(next("--max-encap-depth"), opt.max_encap_depth)) return 2;
+    } else if (arg == "--cp-range") {
+      opt.cp_ranges.emplace_back(next("--cp-range"));
+    } else if (arg == "--cp-ranges") {
+      opt.cp_ranges_file = next("--cp-ranges");
+    } else if (arg == "--security-log") {
+      opt.security_log = next("--security-log");
     } else if (arg == "--quiet") {
       opt.quiet = true;
     } else {
@@ -305,6 +344,36 @@ int main(int argc, char** argv) {
   cfg.reporter_cpu = opt.reporter_cpu;
   cfg.measure_latency = opt.measure_latency;
   cfg.busy_poll = opt.busy_poll;
+
+  if (opt.security) {
+    gtpm::SecurityConfig sc;
+    sc.enabled = true;
+    sc.max_encap_depth = static_cast<uint8_t>(opt.max_encap_depth == 0 ? 1 : opt.max_encap_depth);
+    if (!opt.cp_ranges_file.empty()) {
+      const gtpm::CpLoadResult r = gtpm::load_cp_addresses(opt.cp_ranges_file, sc.cp_addrs);
+      if (!r.ok()) {
+        std::fprintf(stderr, "gtp-meter: %s\n", r.error.c_str());
+        return 1;
+      }
+      std::fprintf(stderr, "gtp-meter: loaded %zu control-plane ranges (%zu skipped)\n", r.added,
+                   r.skipped);
+    }
+    for (const std::string& cidr : opt.cp_ranges) {
+      if (!gtpm::parse_cidr_into(cidr, sc.cp_addrs)) {
+        std::fprintf(stderr, "gtp-meter: bad --cp-range %s\n", cidr.c_str());
+        return 1;
+      }
+    }
+    // The ingest thread and the metering engine share the same policy; each
+    // runs the checks it is positioned to run.
+    cfg.ingest.security = sc;
+    cfg.meter.security = sc;
+    cfg.security_path = opt.security_log;
+    std::fprintf(stderr,
+                 "gtp-meter: tunnel-abuse detection ON (max-encap-depth %u, %u v4 + %u v6 "
+                 "control-plane ranges)\n",
+                 sc.max_encap_depth, sc.cp_addrs.v4_count, sc.cp_addrs.v6_count);
+  }
   cfg.latency_sample_every =
       static_cast<uint32_t>(opt.latency_sample == 0 ? 1 : opt.latency_sample);
 

@@ -52,7 +52,10 @@ struct alignas(64) MeterEvent {
   uint8_t msg_type = 0;
   uint8_t ip_version = 0;
   uint8_t flags = 0;
-  uint8_t _pad[20] = {};
+  uint32_t outer_src_ip = 0;  ///< peer that sent the frame (security attribution)
+  uint16_t sec_flags = 0;     ///< SecFlag bits set on the ingest thread
+  uint8_t encap_depth = 1;    ///< GTP-U nesting depth; 1 = single layer (normal)
+  uint8_t _pad[13] = {};
 
   [[nodiscard]] bool has_qfi() const noexcept { return (flags & kFlagHasQfi) != 0; }
   [[nodiscard]] bool inner_parsed() const noexcept { return (flags & kFlagInnerParsed) != 0; }

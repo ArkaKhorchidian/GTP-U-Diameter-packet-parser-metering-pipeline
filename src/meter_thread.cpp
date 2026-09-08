@@ -38,9 +38,17 @@ Runtime::Runtime(RuntimeConfig cfg)
       meter_ring_(cfg_.meter_ring_size),
       gy_ring_(cfg_.gy_ring_size),
       record_ring_(cfg_.record_ring_size),
+      sec_ring_ingest_(cfg_.security_ring_size),
+      sec_ring_meter_(cfg_.security_ring_size),
       engine_(cfg_.meter),
-      ingest_(&meter_ring_, &gy_ring_, cfg_.ingest) {
+      ingest_(&meter_ring_, &gy_ring_, cfg_.ingest),
+      enum_detector_(cfg_.meter.security) {
   engine_.set_record_sink(&record_ring_);
+  // Two producer threads, so two SPSC rings: the ingest thread pushes onto its
+  // own, the metering thread onto its own, and the single reporter drains both.
+  // Sharing one ring would break the single-producer contract.
+  if (cfg_.ingest.security.enabled) ingest_.set_security_sink(&sec_ring_ingest_);
+  if (cfg_.meter.security.enabled) engine_.set_security_sink(&sec_ring_meter_);
 }
 
 Runtime::~Runtime() {
@@ -48,6 +56,10 @@ Runtime::~Runtime() {
   if (records_file_ != nullptr) {
     std::fclose(records_file_);
     records_file_ = nullptr;
+  }
+  if (security_file_ != nullptr) {
+    std::fclose(security_file_);
+    security_file_ = nullptr;
   }
 }
 
@@ -70,6 +82,13 @@ void Runtime::start() {
                    cfg_.records_path.c_str());
     }
   }
+  if (!cfg_.security_path.empty() && security_file_ == nullptr) {
+    security_file_ = std::fopen(cfg_.security_path.c_str(), "ab");
+    if (security_file_ == nullptr) {
+      std::fprintf(stderr, "gtp-meter: cannot open security alert file %s\n",
+                   cfg_.security_path.c_str());
+    }
+  }
 
   meter_thread_ = std::thread([this] { meter_loop(); });
   reporter_thread_ = std::thread([this] { reporter_loop(); });
@@ -83,7 +102,9 @@ void Runtime::stop() {
   reporter_stop_.store(true, std::memory_order_release);
   if (reporter_thread_.joinable()) reporter_thread_.join();
   drain_records();  // anything the reporter did not get to
+  drain_security();
   if (records_file_ != nullptr) std::fflush(records_file_);
+  if (security_file_ != nullptr) std::fflush(security_file_);
 }
 
 void Runtime::meter_loop() {
@@ -162,6 +183,17 @@ void Runtime::publish_locked(uint64_t now) {
                                           static_cast<double>(engine_.teid_map().lookup_count());
   snap.meter_batches = meter_batches_;
   snap.meter_idle_polls = meter_idle_polls_;
+  const IngestStats& is = ingest_.stats();
+  snap.sec_nested_gtpu = is.sec_nested_gtpu;
+  snap.sec_encap_depth_exceeded = is.sec_encap_depth_exceeded;
+  snap.sec_inner_cp_proto = is.sec_inner_cp_proto;
+  snap.sec_boundary_bridge = is.sec_boundary_bridge;
+  snap.sec_inspection_incomplete = is.sec_inspection_incomplete;
+  snap.sec_source_spoof = engine_.stats().source_spoof_events;
+  snap.sec_alerts = is.sec_alerts;
+  snap.sec_alerts_dropped = is.sec_alerts_dropped;
+  snap.sec_enumeration_alerts = enumeration_alerts_.load(std::memory_order_relaxed);
+  snap.sec_ring_depth = sec_ring_ingest_.size_approx() + sec_ring_meter_.size_approx();
   stats_.store(snap);
 
   // Only build the per-subscriber/per-flow tables while someone is reading
@@ -290,16 +322,53 @@ void Runtime::drain_records() {
   }
 }
 
+void Runtime::drain_security() {
+  // Drain both producer rings (ingest and metering) on this one thread, run the
+  // enumeration correlator, and write NDJSON. All aggregation lives here, off
+  // the packet path.
+  auto handle = [this](const SecurityEvent& se) {
+    std::string extra;
+    if (cfg_.meter.security.detect_enumeration) {
+      const EnumVerdict v = enum_detector_.observe(se);
+      if (v.fire) {
+        enumeration_alerts_.fetch_add(1, std::memory_order_relaxed);
+        char buf[128];
+        std::snprintf(buf, sizeof(buf),
+                      R"("enumeration_suspected":true,"distinct_teids":%u,"sequential":%s)",
+                      v.distinct, v.sequential ? "true" : "false");
+        extra = buf;
+      }
+    }
+    if (security_file_ == nullptr) {
+      security_written_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    const std::string line = security_event_ndjson(se, extra);
+    if (std::fwrite(line.data(), 1, line.size(), security_file_) == line.size() &&
+        std::fputc('\n', security_file_) != EOF) {
+      security_written_.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+
+  SecurityEvent se;
+  while (sec_ring_ingest_.try_pop(se)) handle(se);
+  while (sec_ring_meter_.try_pop(se)) handle(se);
+}
+
 void Runtime::reporter_loop() {
   if (cfg_.reporter_cpu >= 0) (void)pin_this_thread(cfg_.reporter_cpu);
 
   while (!reporter_stop_.load(std::memory_order_acquire)) {
     drain_records();
+    drain_security();
     if (records_file_ != nullptr) std::fflush(records_file_);
+    if (security_file_ != nullptr) std::fflush(security_file_);
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   drain_records();
+  drain_security();
   if (records_file_ != nullptr) std::fflush(records_file_);
+  if (security_file_ != nullptr) std::fflush(security_file_);
 }
 
 }  // namespace gtpm

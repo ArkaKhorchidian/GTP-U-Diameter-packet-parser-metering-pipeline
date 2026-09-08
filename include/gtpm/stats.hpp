@@ -75,6 +75,17 @@ struct PipelineSnapshot {
   uint64_t teid_table_capacity = 0;
   uint64_t meter_batches = 0;
   uint64_t meter_idle_polls = 0;
+  // Security detection (CCS '25).
+  uint64_t sec_nested_gtpu = 0;
+  uint64_t sec_encap_depth_exceeded = 0;
+  uint64_t sec_inner_cp_proto = 0;
+  uint64_t sec_boundary_bridge = 0;
+  uint64_t sec_inspection_incomplete = 0;
+  uint64_t sec_source_spoof = 0;
+  uint64_t sec_alerts = 0;
+  uint64_t sec_alerts_dropped = 0;
+  uint64_t sec_enumeration_alerts = 0;
+  uint64_t sec_ring_depth = 0;
   double teid_probes_per_lookup = 0.0;
   double teid_load_factor = 0.0;
 };

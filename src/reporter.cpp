@@ -119,6 +119,28 @@ std::string render_prometheus(const PipelineSnapshot& s, const DetailSnapshot* d
   counter(out, "gtpm_usage_records_written_total", "Usage records written to disk",
           s.records_written);
   counter(out, "gtpm_gy_events_total", "Gy charging events applied", s.meter.gy_events);
+
+  counter(out, "gtpm_security_nested_gtpu_total",
+          "G-PDUs whose inner payload was itself GTP-U (protocol tunneling)", s.sec_nested_gtpu);
+  counter(out, "gtpm_security_encap_depth_exceeded_total",
+          "Packets nested deeper than the configured encapsulation bound",
+          s.sec_encap_depth_exceeded);
+  counter(out, "gtpm_security_inner_cp_proto_total",
+          "Inner payloads carrying a control-plane protocol (NGAP/PFCP/GTP-C)",
+          s.sec_inner_cp_proto);
+  counter(out, "gtpm_security_boundary_bridge_total",
+          "Inner control protocol aimed at a control-plane destination", s.sec_boundary_bridge);
+  counter(out, "gtpm_security_source_spoof_total",
+          "Packets whose inner source was not the TEID's bound UE (reflection)",
+          s.sec_source_spoof);
+  counter(out, "gtpm_security_inspection_incomplete_total",
+          "Packets where header inspection gave up (ext-header cap or fragment)",
+          s.sec_inspection_incomplete);
+  counter(out, "gtpm_security_enumeration_alerts_total", "Sources flagged for TEID enumeration",
+          s.sec_enumeration_alerts);
+  counter(out, "gtpm_security_alerts_total", "Security alerts emitted", s.sec_alerts);
+  counter(out, "gtpm_security_alerts_dropped_total",
+          "Security alerts lost because the alert ring was full", s.sec_alerts_dropped);
   counter(out, "gtpm_gy_reported_octets_total", "Octets reported by the charging plane",
           s.meter.gy_reported_octets);
 
