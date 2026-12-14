@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <string>
 #include <thread>
 
@@ -257,6 +258,51 @@ TEST("reporter/serves_over_a_real_socket") {
   CHECK(contains(response, "Content-Type: text/plain"));
   CHECK(contains(response, "gtpm_meter_events_total"));
   CHECK_EQ(server.requests_served(), 1ULL);
+}
+
+// A scraper that gives up mid-response (timeout, Ctrl-C on curl, a load
+// balancer health check) resets the connection. Writing to that socket must
+// fail with EPIPE, not raise SIGPIPE: the default action of SIGPIPE terminates
+// the whole gtp-meter process, metering state and unwritten records included.
+TEST("reporter/client_reset_does_not_kill_the_process") {
+  RuntimeConfig cfg;
+  cfg.meter.max_subscribers = 64;
+  cfg.meter.teid_table_capacity = 256;
+  cfg.meter.flow_table_capacity = 256;
+  cfg.publish_interval_ns = 1'000'000ULL;
+  Runtime rt(cfg);
+  rt.start();
+
+  HttpReporter server(rt, 0);
+  std::string error;
+  REQUIRE(server.start(error));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(server.port());
+  REQUIRE_EQ(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr), 1);
+
+  for (int i = 0; i < 5; ++i) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(fd >= 0);
+    REQUIRE_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    const std::string request = "GET /metrics HTTP/1.1\r\n\r\n";
+    (void)::send(fd, request.data(), request.size(), 0);
+    linger lg{1, 0};  // close() now sends RST instead of FIN
+    (void)::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    ::close(fd);
+  }
+
+  // Give the server time to answer (and fail to answer) all five.
+  for (int i = 0; i < 200 && server.requests_served() < 5; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  server.stop();
+  rt.stop();
+
+  // Reaching this line at all is the assertion: SIGPIPE would have killed us.
+  CHECK_EQ(server.requests_served(), 5ULL);
 }
 
 GTPM_TEST_MAIN()

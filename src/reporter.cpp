@@ -19,6 +19,25 @@ namespace gtpm {
 
 namespace {
 
+// A client that resets the connection before the response is written must
+// cost us an EPIPE, not a SIGPIPE: the default action of SIGPIPE terminates
+// the process, and with it all metering state. Linux suppresses it per send()
+// with MSG_NOSIGNAL; macOS has no such flag and uses SO_NOSIGPIPE per socket.
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
+
+void suppress_sigpipe(int fd) noexcept {
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+  (void)fd;
+#endif
+}
+
 void append(std::string& out, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 
 void append(std::string& out, const char* fmt, ...) {
@@ -532,6 +551,7 @@ void HttpReporter::serve_loop() {
 
     const int fd = ::accept(listen_fd_, nullptr, nullptr);
     if (fd < 0) continue;
+    suppress_sigpipe(fd);
 
     // Bounded read of the request head; anything larger is not a request we
     // serve, and an unbounded read is how a metrics endpoint becomes a DoS.
@@ -557,9 +577,9 @@ void HttpReporter::serve_loop() {
         head, sizeof(head),
         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
         res.status, status_text(res.status), res.content_type.c_str(), res.body.size());
-    if (head_len > 0) (void)::send(fd, head, static_cast<size_t>(head_len), 0);
+    if (head_len > 0) (void)::send(fd, head, static_cast<size_t>(head_len), kSendFlags);
     if (req.method != "HEAD" && !res.body.empty()) {
-      (void)::send(fd, res.body.data(), res.body.size(), 0);
+      (void)::send(fd, res.body.data(), res.body.size(), kSendFlags);
     }
     ::close(fd);
   }
