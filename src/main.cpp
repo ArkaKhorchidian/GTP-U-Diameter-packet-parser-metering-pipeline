@@ -3,6 +3,7 @@
 // gtp-meter: parse GTP-U and Diameter from a capture or a live interface,
 // meter per subscriber, emit usage records, and expose live counters.
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -78,10 +79,31 @@ SECURITY (tunnel-abuse detection, CCS '25 — off by default)
 
 bool parse_u64_arg(const char* value, uint64_t& out) {
   if (value == nullptr || *value == '\0') return false;
+  // strtoull accepts a leading '-' (wrapping to a huge value) and saturates on
+  // overflow; neither is a number the user meant.
+  if (*value == '-') return false;
   char* end = nullptr;
+  errno = 0;
   const unsigned long long parsed = std::strtoull(value, &end, 0);
-  if (end == value || (end != nullptr && *end != '\0')) return false;
+  if (end == value || (end != nullptr && *end != '\0') || errno == ERANGE) return false;
   out = parsed;
+  return true;
+}
+
+/// Parse a numeric option and require it to lie in [lo, hi]. Values are later
+/// narrowed (port to uint16_t, depth to uint8_t, loops to uint32_t) or scaled
+/// (seconds to ns, MB to bytes), so out-of-range input would silently become a
+/// different setting instead of an error.
+bool parse_ranged_arg(const char* name, const char* value, uint64_t lo, uint64_t hi,
+                      uint64_t& out) {
+  uint64_t v = 0;
+  if (!parse_u64_arg(value, v) || v < lo || v > hi) {
+    std::fprintf(stderr, "gtp-meter: %s must be an integer in [%llu, %llu], got '%s'\n", name,
+                 static_cast<unsigned long long>(lo), static_cast<unsigned long long>(hi),
+                 value == nullptr ? "" : value);
+    return false;
+  }
+  out = v;
   return true;
 }
 
@@ -248,21 +270,30 @@ int main(int argc, char** argv) {
     } else if (arg == "--records") {
       opt.records_path = next("--records");
     } else if (arg == "--http") {
-      if (!parse_u64_arg(next("--http"), opt.http_port)) return 2;
+      if (!parse_ranged_arg("--http", next("--http"), 0, 65535, opt.http_port)) return 2;
     } else if (arg == "--http-bind") {
       opt.http_bind = next("--http-bind");
     } else if (arg == "--loops") {
-      if (!parse_u64_arg(next("--loops"), opt.loops)) return 2;
+      if (!parse_ranged_arg("--loops", next("--loops"), 0, UINT32_MAX, opt.loops)) return 2;
     } else if (arg == "--max-pps") {
       if (!parse_u64_arg(next("--max-pps"), opt.max_pps)) return 2;
     } else if (arg == "--report-interval") {
-      if (!parse_u64_arg(next("--report-interval"), opt.report_interval_s)) return 2;
+      if (!parse_ranged_arg("--report-interval", next("--report-interval"), 0,
+                            UINT64_MAX / 1'000'000'000ULL, opt.report_interval_s)) {
+        return 2;
+      }
     } else if (arg == "--volume-threshold") {
-      if (!parse_u64_arg(next("--volume-threshold"), opt.volume_threshold_mb)) return 2;
+      if (!parse_ranged_arg("--volume-threshold", next("--volume-threshold"), 0, UINT64_MAX >> 20,
+                            opt.volume_threshold_mb)) {
+        return 2;
+      }
     } else if (arg == "--ring-size") {
       if (!parse_u64_arg(next("--ring-size"), opt.ring_size)) return 2;
     } else if (arg == "--latency-sample") {
-      if (!parse_u64_arg(next("--latency-sample"), opt.latency_sample)) return 2;
+      if (!parse_ranged_arg("--latency-sample", next("--latency-sample"), 0, UINT32_MAX,
+                            opt.latency_sample)) {
+        return 2;
+      }
     } else if (arg == "--ingest-cpu") {
       opt.ingest_cpu = std::atoi(next("--ingest-cpu"));
     } else if (arg == "--meter-cpu") {
@@ -280,7 +311,10 @@ int main(int argc, char** argv) {
     } else if (arg == "--security") {
       opt.security = true;
     } else if (arg == "--max-encap-depth") {
-      if (!parse_u64_arg(next("--max-encap-depth"), opt.max_encap_depth)) return 2;
+      if (!parse_ranged_arg("--max-encap-depth", next("--max-encap-depth"), 0, UINT8_MAX,
+                            opt.max_encap_depth)) {
+        return 2;
+      }
     } else if (arg == "--cp-range") {
       opt.cp_ranges.emplace_back(next("--cp-range"));
     } else if (arg == "--cp-ranges") {
