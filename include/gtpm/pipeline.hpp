@@ -135,12 +135,14 @@ class Ingest {
                           outer.tuple.dst_v4());
     }
 
-    if (cfg_.parse_diameter &&
-        (outer.tuple.proto == static_cast<uint8_t>(IpProto::kTcp) ||
-         outer.tuple.proto == static_cast<uint8_t>(IpProto::kSctp)) &&
-        (outer.tuple.dst_port == cfg_.diameter_port ||
-         outer.tuple.src_port == cfg_.diameter_port)) {
-      return process_diameter(outer.l4_payload, ts_ns);
+    if (cfg_.parse_diameter && (outer.tuple.dst_port == cfg_.diameter_port ||
+                                outer.tuple.src_port == cfg_.diameter_port)) {
+      if (outer.tuple.proto == static_cast<uint8_t>(IpProto::kTcp)) {
+        return process_diameter(outer.l4_payload, ts_ns);
+      }
+      if (outer.tuple.proto == static_cast<uint8_t>(IpProto::kSctp)) {
+        return process_sctp_diameter(outer.l4_payload, ts_ns);
+      }
     }
 
     ++stats_.not_gtpu_port;
@@ -260,6 +262,52 @@ class Ingest {
     ev.encap_depth = depth;
     ev.sec_flags = bits;
     if (bits != 0) emit_security(ev, outer_h, innermost, inner_teid, outer_dst, bits, depth);
+  }
+
+  /// Process the chunks of an SCTP packet on the Diameter port. Diameter
+  /// messages are the user data of DATA / I-DATA chunks (RFC 9260 §3.3.1,
+  /// RFC 8260 §2.1); the chunk header in front of them is not Diameter. Only
+  /// unfragmented user messages (B and E both set) are parsed, mirroring the
+  /// whole-messages-only rule for TCP segments.
+  FrameOutcome process_sctp_diameter(Bytes chunks, uint64_t ts_ns) noexcept {
+    constexpr uint8_t kSctpData = 0;
+    constexpr uint8_t kSctpIData = 64;
+    constexpr size_t kDataHeaderLen = 16;
+    constexpr size_t kIDataHeaderLen = 20;
+    constexpr uint8_t kBeginEnd = 0x03;
+
+    bool produced = false;
+    bool error = false;
+    size_t off = 0;
+    while (chunks.size() - off >= 4) {
+      const uint8_t type = chunks[off];
+      const uint8_t flags = chunks[off + 1];
+      const size_t len = load_be16(chunks.data() + off + 2);
+      if (len < 4 || len > chunks.size() - off) {
+        ++stats_.diameter_parse_errors;
+        error = true;
+        break;
+      }
+      const size_t hdr = type == kSctpData    ? kDataHeaderLen
+                         : type == kSctpIData ? kIDataHeaderLen
+                                              : 0;
+      if (hdr != 0) {
+        if (len < hdr || (flags & kBeginEnd) != kBeginEnd) {
+          ++stats_.diameter_parse_errors;  // fragmented or malformed user message
+          error = true;
+        } else {
+          const FrameOutcome o = process_diameter(chunks.subspan(off + hdr, len - hdr), ts_ns);
+          if (o == FrameOutcome::kGyControl) produced = true;
+          if (o == FrameOutcome::kParseError) error = true;
+        }
+      }
+      // Chunks are padded to a 4-byte boundary; the padding is not in `len`.
+      const size_t advance = (len + 3) & ~size_t{3};
+      if (advance >= chunks.size() - off) break;
+      off += advance;
+    }
+    if (produced) return FrameOutcome::kGyControl;
+    return error ? FrameOutcome::kParseError : FrameOutcome::kNotOurTraffic;
   }
 
   /// Process a buffer holding one or more complete Diameter messages.

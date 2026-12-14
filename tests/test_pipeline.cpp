@@ -202,6 +202,77 @@ TEST("pipeline/multiple_diameter_messages_in_one_segment") {
   CHECK_EQ(b.cc_request_number, 1u);
 }
 
+namespace {
+
+// One SCTP DATA chunk (RFC 9260 §3.3.1) carrying `msg`, padded to 4 bytes.
+Buf sctp_data_chunk(const Buf& msg, uint8_t flags = 0x03, uint32_t tsn = 1) {
+  Buf c;
+  const uint16_t len = static_cast<uint16_t>(16 + msg.size());
+  c.push_back(0);      // type: DATA
+  c.push_back(flags);  // B|E = an unfragmented user message
+  c.push_back(static_cast<uint8_t>(len >> 8));
+  c.push_back(static_cast<uint8_t>(len));
+  for (int i = 3; i >= 0; --i) c.push_back(static_cast<uint8_t>(tsn >> (8 * i)));
+  c.insert(c.end(), {0, 0, 0, 0});   // stream id, stream sequence number
+  c.insert(c.end(), {0, 0, 0, 46});  // PPID 46 = Diameter
+  c.insert(c.end(), msg.begin(), msg.end());
+  while (c.size() % 4 != 0) c.push_back(0);
+  return c;
+}
+
+}  // namespace
+
+// Diameter runs over SCTP as often as over TCP (RFC 6733 §2.1). SCTP's common
+// header is followed by chunks, and the Diameter message is the user data of a
+// DATA chunk, not the bytes right after the 12-byte common header.
+TEST("pipeline/diameter_over_sctp_is_parsed_from_data_chunks") {
+  SpscRing<GyEvent> gy_ring(64);
+  Ingest ingest(nullptr, &gy_ring);
+
+  synth::GySpec a;
+  a.imsi = "310150000000077";
+  a.request_number = 3;
+  synth::GySpec b;
+  b.imsi = "310150000000078";
+  b.request_number = 4;
+  // Two DATA chunks bundled in one SCTP packet, as SCTP stacks routinely do.
+  Buf chunks = sctp_data_chunk(synth::build_ccr(a), 0x03, 10);
+  const Buf second = sctp_data_chunk(synth::build_ccr(b), 0x03, 11);
+  chunks.insert(chunks.end(), second.begin(), second.end());
+
+  synth::UdpSpec us;
+  us.src_port = 3868;
+  us.dst_port = kDiameterPort;
+  const Buf ip = synth::build_ipv4_sctp(us, view(chunks));
+  const Buf frame = synth::build_ethernet(view(ip));
+
+  CHECK_EQ(ingest.process_frame(view(frame), 42), FrameOutcome::kGyControl);
+  CHECK_EQ(ingest.stats().diameter_messages, 2ULL);
+  CHECK_EQ(ingest.stats().diameter_parse_errors, 0ULL);
+
+  GyEvent e1, e2;
+  REQUIRE(gy_ring.try_pop(e1));
+  REQUIRE(gy_ring.try_pop(e2));
+  CHECK_EQ(e1.imsi, 310150000000077ULL);
+  CHECK_EQ(e1.cc_request_number, 3u);
+  CHECK_EQ(e2.imsi, 310150000000078ULL);
+  CHECK_EQ(e2.cc_request_number, 4u);
+}
+
+TEST("pipeline/sctp_control_chunks_are_not_diameter") {
+  SpscRing<GyEvent> gy_ring(64);
+  Ingest ingest(nullptr, &gy_ring);
+  // A lone SACK chunk (type 3) on the Diameter association.
+  const Buf sack = {3, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0x10, 0, 0, 0, 0, 0};
+  synth::UdpSpec us;
+  us.dst_port = kDiameterPort;
+  const Buf ip = synth::build_ipv4_sctp(us, view(sack));
+  CHECK_EQ(ingest.process_frame(view(synth::build_ethernet(view(ip))), 1),
+           FrameOutcome::kNotOurTraffic);
+  CHECK_EQ(ingest.stats().diameter_parse_errors, 0ULL);
+  CHECK(gy_ring.empty_approx());
+}
+
 TEST("pipeline/partial_diameter_message_is_not_half_parsed") {
   SpscRing<GyEvent> gy_ring(64);
   Ingest ingest(nullptr, &gy_ring);
