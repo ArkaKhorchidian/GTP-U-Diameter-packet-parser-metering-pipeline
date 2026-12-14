@@ -94,6 +94,23 @@ TEST("session/skips_malformed_rows_without_failing") {
   CHECK_EQ(r.skipped_lines, size_t{4});
 }
 
+// A value too large for 64 bits must be rejected, not wrapped: 2^64 + 1 used to
+// come out as 1 and slip under the 32-bit TEID range check as a valid TEID.
+TEST("session/rejects_numbers_that_overflow_64_bits") {
+  const std::string path = write_temp(
+      "310150000000008,18446744073709551617,2,3\n"   // ul_teid = 2^64 + 1
+      "310150000000009,0x10000000000000005,2,3\n"    // ul_teid = 2^68 + 5 (hex)
+      "36893488147419103232310150000000010,1,2,3\n"  // IMSI wraps past 2^64
+      "310150000000011,300,400,2\n");
+  const SessionLoadResult r = load_sessions_csv(path);
+  std::remove(path.c_str());
+
+  REQUIRE(r.ok());
+  REQUIRE_EQ(r.sessions.size(), size_t{1});
+  CHECK_EQ(r.sessions[0].imsi, 310150000000011ULL);
+  CHECK_EQ(r.skipped_lines, size_t{3});
+}
+
 TEST("session/missing_file_reports_an_error") {
   const SessionLoadResult r = load_sessions_csv("/nonexistent/path/sessions.csv");
   CHECK(!r.ok());

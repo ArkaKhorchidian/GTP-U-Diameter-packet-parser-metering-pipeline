@@ -70,6 +70,9 @@ namespace detail {
     } else {
       return false;
     }
+    // Reject instead of wrapping: a wrapped value can land back inside a
+    // later range check (2^64 + 1 would become TEID 1).
+    if (v > (UINT64_MAX - digit) / static_cast<uint64_t>(base)) return false;
     v = v * static_cast<uint64_t>(base) + digit;
   }
   out = v;
